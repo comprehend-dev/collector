@@ -34,8 +34,8 @@ type Deployment struct {
 type Job struct {
 	Namespace	string		`json:"namespace"`
 	Name		string		`json:"name"`
-	Parallelism	int32		`json:"parallelism"`
-	Completions	int32		`json:"completions"`
+	Parallelism	*int32		`json:"parallelism,omitempty"`
+	Completions	*int32		`json:"completions,omitempty"`
 	Suspend		bool		`json:"suspend"`
 	Selector	Selector 	`json:"selector"`
 	Template	PodTemplate	`json:"template"`
@@ -45,9 +45,9 @@ type CronJob struct {
 	Namespace	string		`json:"namespace"`
 	Name		string		`json:"name"`
 	Schedule	string		`json:"schedule"`
-	TimeZone	string		`json:"timezone"`
+	TimeZone	string		`json:"timezone,omitempty"`
 	Suspend		bool		`json:"suspend"`
-	JobTemplate	Job		`json:"jobtemplate"`
+	JobTemplate	Job		`json:"jobTemplate"`
 }
 
 type Selector struct {
@@ -75,7 +75,7 @@ type Pod struct {
 	Reason			string			`json:"reason"`
 	HostIP			string			`json:"hostip"`
 	NodeName		string			`json:"nodeName"`
-	StartTime		time.Time		`json:"startTime"`
+	StartTime		*time.Time		`json:"startTime,omitempty"`
 	Metrics			*ResourceUsage		`json:"metrics,omitempty"`
 	ContainerStatuses	[]ContainerStatus	`json:"containerStatuses"`
 }
