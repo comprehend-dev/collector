@@ -118,7 +118,8 @@ func (c PostgresCollector) Collect() (models.Model, error) {
 			from pg_namespace
 				left join (
 					select relnamespace,
-					json_agg(json_build_object(
+					-- Without the nulls, so that an unknown number of rows is left out.
+					json_agg(json_strip_nulls(json_build_object(
                                             'name', relname,
                                             'columns', cols,
 					    'rows', case
@@ -126,8 +127,9 @@ func (c PostgresCollector) Collect() (models.Model, error) {
 						    -- this query, which only reads catalog metadata visible regardless of
 						    -- table-level grants). Missing that permission on one table must not
 						    -- abort collection of every other table, so fall back to the same
-						    -- reltuples estimate already used for huge tables.
-						    when not has_table_privilege(pg_class.oid, 'SELECT') then reltuples
+						    -- reltuples estimate already used for huge tables. It is -1 until the
+						    -- table is first analyzed.
+						    when not has_table_privilege(pg_class.oid, 'SELECT') then nullif(reltuples, -1)
 						    when reltuples < 100000000 then (
 							    xpath('/row/cnt/text()', query_to_xml(format('select count(*) as cnt from %I.%I', nspname, relname), false, true, ''))
 						    )[1]::text::int
@@ -136,7 +138,7 @@ func (c PostgresCollector) Collect() (models.Model, error) {
                                             'unique_keys', coalesce(uniqs, '[]'::json),
                                             'foreign_keys', coalesce(cons, '[]'::json),
                                             'indexes', coalesce(indxs, '[]'::json)
-                                        )) as tables
+                                        ))) as tables
 					from pg_class
 						join pg_namespace on pg_namespace.oid = pg_class.relnamespace
 						left join (
