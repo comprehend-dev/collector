@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 	"github.com/comprehend-dev/collector/models"
 	"github.com/go-ini/ini"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/homedir"
 	"k8s.io/metrics/pkg/client/clientset/versioned"
+	"k8s.io/utils/ptr"
 )
 
 var warnedOnce sync.Map
@@ -43,8 +45,8 @@ type KubernetesCollector struct {
 	Collector
 	namespace string
 	clusterHost string
-	clientSet *kubernetes.Clientset
-	metricsClientSet *versioned.Clientset
+	clientSet kubernetes.Interface
+	metricsClientSet versioned.Interface
 }
 
 /* For kubernetes the collector runs either inside a pod in the cluster, in which
@@ -156,6 +158,42 @@ func (c KubernetesCollector) CollectContainers(containerList []corev1.Container)
 	return containers, nil
 }
 
+// collectJob describes a job, or the template a cron job makes its jobs from. Kubernetes fills in
+// the defaults of a job but not those of a template, so nearly everything here may be missing.
+func (c KubernetesCollector) collectJob(meta metav1.ObjectMeta, spec batchv1.JobSpec) (models.Job, error) {
+	containers, err := c.CollectContainers(spec.Template.Spec.Containers)
+	if err != nil {
+		return models.Job{}, err
+	}
+	return models.Job{
+		Namespace: meta.Namespace,
+		Name: meta.Name,
+		Parallelism: spec.Parallelism,
+		Completions: spec.Completions,
+		Suspend: ptr.Deref(spec.Suspend, false),
+		Selector: collectSelector(spec.Selector),
+		Template: models.PodTemplate{
+			Labels: collectLabels(spec.Template.Labels),
+			Containers: containers,
+		},
+	}, nil
+}
+
+func collectSelector(selector *metav1.LabelSelector) models.Selector {
+	if selector == nil {
+		return models.Selector{MatchLabels: map[string]string{}}
+	}
+	return models.Selector{MatchLabels: collectLabels(selector.MatchLabels)}
+}
+
+// collectLabels makes missing labels an empty object: ingestion refuses a null.
+func collectLabels(labels map[string]string) map[string]string {
+	if labels == nil {
+		return map[string]string{}
+	}
+	return labels
+}
+
 func (c KubernetesCollector) Collect() (models.Model, error) {
 	nodeMetrics, err := c.metricsClientSet.MetricsV1beta1().NodeMetricses().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
@@ -224,18 +262,23 @@ func (c KubernetesCollector) Collect() (models.Model, error) {
 				Metrics:        containerMetrics[cs.Name],
 			}
 		}
+		// A pod has no start time until a node takes it, which may be never.
+		var startTime *time.Time
+		if pod.Status.StartTime != nil {
+			startTime = &pod.Status.StartTime.Time
+		}
 		p[i] = models.Pod{
 			UID:              string(pod.UID),
 			Namespace:        pod.Namespace,
 			Name:             pod.Name,
-			Labels:           pod.Labels,
+			Labels:           collectLabels(pod.Labels),
 			Phase:            string(pod.Status.Phase),
 			Terminating:      pod.DeletionTimestamp != nil,
 			Message:          pod.Status.Message,
 			Reason:           pod.Status.Reason,
 			HostIP:           pod.Status.HostIP,
 			NodeName:         pod.Spec.NodeName,
-			StartTime:        pod.Status.StartTime.Time,
+			StartTime:        startTime,
 			Metrics:          podUsage,
 			ContainerStatuses: containerStatuses,
 		}
@@ -258,13 +301,11 @@ func (c KubernetesCollector) Collect() (models.Model, error) {
 		d[i] = models.Deployment{
 			Namespace: deployment.Namespace,
 			Name: deployment.Name,
-			Replicas: *deployment.Spec.Replicas,
+			Replicas: ptr.Deref(deployment.Spec.Replicas, 1),
 			Paused: deployment.Spec.Paused,
-			Selector: models.Selector{
-				MatchLabels: deployment.Spec.Selector.MatchLabels,
-			},
+			Selector: collectSelector(deployment.Spec.Selector),
 			Template: models.PodTemplate{
-				Labels: deployment.Spec.Template.Labels,
+				Labels: collectLabels(deployment.Spec.Template.Labels),
 				Containers: containers,
 			},
 		}
@@ -279,23 +320,9 @@ func (c KubernetesCollector) Collect() (models.Model, error) {
 	}
 	j := make([]models.Job, len(jobs.Items))
 	for i, job := range jobs.Items {
-		containers, err := c.CollectContainers(job.Spec.Template.Spec.Containers)
+		j[i], err = c.collectJob(job.ObjectMeta, job.Spec)
 		if err != nil {
 			return nil, err
-		}
-		j[i] = models.Job{
-			Namespace: job.Namespace,
-			Name: job.Name,
-			Parallelism: *job.Spec.Parallelism,
-			Completions: *job.Spec.Completions,
-			Suspend: *job.Spec.Suspend,
-			Selector: models.Selector{
-				MatchLabels: job.Spec.Selector.MatchLabels,
-			},
-			Template: models.PodTemplate{
-				Labels: job.Spec.Template.Labels,
-				Containers: containers,
-			},
 		}
 	}
 
@@ -308,8 +335,7 @@ func (c KubernetesCollector) Collect() (models.Model, error) {
 	}
 	cj := make([]models.CronJob, len(cronjobs.Items))
 	for i, cronjob := range cronjobs.Items {
-		job := cronjob.Spec.JobTemplate
-		containers, err := c.CollectContainers(job.Spec.Template.Spec.Containers)
+		jobTemplate, err := c.collectJob(cronjob.Spec.JobTemplate.ObjectMeta, cronjob.Spec.JobTemplate.Spec)
 		if err != nil {
 			return nil, err
 		}
@@ -317,22 +343,9 @@ func (c KubernetesCollector) Collect() (models.Model, error) {
 			Namespace: cronjob.Namespace,
 			Name: cronjob.Name,
 			Schedule: cronjob.Spec.Schedule,
-			TimeZone: *cronjob.Spec.TimeZone,
-			Suspend: *cronjob.Spec.Suspend,
-			JobTemplate: models.Job{
-				Namespace: job.Namespace,
-				Name: job.Name,
-				Parallelism: *job.Spec.Parallelism,
-				Completions: *job.Spec.Completions,
-				Suspend: *job.Spec.Suspend,
-				Selector: models.Selector{
-					MatchLabels: job.Spec.Selector.MatchLabels,
-				},
-				Template: models.PodTemplate{
-					Labels: job.Spec.Template.Labels,
-					Containers: containers,
-				},
-			},
+			TimeZone: ptr.Deref(cronjob.Spec.TimeZone, ""),
+			Suspend: ptr.Deref(cronjob.Spec.Suspend, false),
+			JobTemplate: jobTemplate,
 		}
 	}
 

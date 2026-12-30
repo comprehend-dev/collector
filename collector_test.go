@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,7 @@ type collectedKey struct {
 type collectedTable struct {
 	Name       string            `json:"name"`
 	Columns    []collectedColumn `json:"columns"`
-	Rows       int               `json:"rows"`
+	Rows       *int              `json:"rows"`
 	PrimaryKey *collectedKey     `json:"primary_key"`
 }
 
@@ -93,13 +94,20 @@ func TestVersionFlag(t *testing.T) {
 	assert.Equal(t, "comprehend.dev collector 1.2.3-test\n", string(out))
 }
 
-func TestPostgresCollector(t *testing.T) {
+func testPostgres(t *testing.T) string {
+	t.Helper()
+
 	connStr := os.Getenv("COLLECTOR_TEST_POSTGRES")
 	if connStr == "" {
 		t.Skip("set COLLECTOR_TEST_POSTGRES to a PostgreSQL connection string to run this test")
 	}
+	return connStr
+}
 
-	createFixture(t, connStr)
+// collectFromPostgres runs the collector against the database and returns what it ingested first.
+func collectFromPostgres(t *testing.T, connStr string) databasePayload {
+	t.Helper()
+
 	binary := buildCollector(t, "1.2.3-test")
 
 	payloads := make(chan databasePayload, 1)
@@ -151,24 +159,36 @@ func TestPostgresCollector(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for the collector to ingest")
 	}
+	return payload
+}
 
-	assert.NotEmpty(t, payload.Host, "reported the database host")
+func findTable(t *testing.T, payload databasePayload, name string) collectedTable {
+	t.Helper()
 
-	var fixture *collectedTable
-	for i := range payload.Databases {
-		database := &payload.Databases[i]
+	for _, database := range payload.Databases {
 		if database.Schema != "public" {
 			continue
 		}
-		for j := range database.Tables {
-			if database.Tables[j].Name == fixtureTable {
-				fixture = &database.Tables[j]
+		for _, table := range database.Tables {
+			if table.Name == name {
+				return table
 			}
 		}
 	}
-	require.NotNil(t, fixture, "collected the fixture table from the public schema")
+	require.Fail(t, "table not collected from the public schema", name)
+	return collectedTable{}
+}
 
-	assert.Equal(t, 2, fixture.Rows, "counted the fixture rows")
+func TestPostgresCollector(t *testing.T) {
+	connStr := testPostgres(t)
+	createFixture(t, connStr)
+	payload := collectFromPostgres(t, connStr)
+
+	assert.NotEmpty(t, payload.Host, "reported the database host")
+
+	fixture := findTable(t, payload, fixtureTable)
+	require.NotNil(t, fixture.Rows, "reported a number of rows")
+	assert.Equal(t, 2, *fixture.Rows, "counted the fixture rows")
 
 	require.NotNil(t, fixture.PrimaryKey, "collected the primary key")
 	assert.Equal(t, []string{"id"}, fixture.PrimaryKey.ColumnNames)
@@ -180,6 +200,46 @@ func TestPostgresCollector(t *testing.T) {
 	assert.Equal(t, collectedColumn{Name: "id", Type: "int4", Nullable: false}, columns["id"])
 	assert.Equal(t, collectedColumn{Name: "name", Type: "text", Nullable: false}, columns["name"])
 	assert.Equal(t, collectedColumn{Name: "description", Type: "text", Nullable: true}, columns["description"])
+}
+
+// Tables the collector may not read are reported with PostgreSQL's estimate of their rows, or with
+// no number while PostgreSQL has none.
+func TestPostgresCollectorWithoutSelect(t *testing.T) {
+	connStr := testPostgres(t)
+	limited, err := url.Parse(connStr)
+	require.NoError(t, err, "COLLECTOR_TEST_POSTGRES has to be a URI for this test")
+	limited.User = url.UserPassword("collector_test_limited", "limited")
+
+	db, err := sql.Open("postgres", connStr)
+	require.NoError(t, err, "opening the test database")
+	cleanUp := func() {
+		_, _ = db.Exec("DROP TABLE IF EXISTS collector_test_analyzed, collector_test_never_analyzed")
+		_, _ = db.Exec("DROP ROLE IF EXISTS collector_test_limited")
+	}
+	t.Cleanup(func() {
+		cleanUp()
+		db.Close()
+	})
+	cleanUp()
+
+	for _, statement := range []string{
+		"CREATE ROLE collector_test_limited LOGIN PASSWORD 'limited'",
+		"CREATE TABLE collector_test_analyzed AS SELECT generate_series(1, 300) AS id",
+		"ANALYZE collector_test_analyzed",
+		"CREATE TABLE collector_test_never_analyzed (id int) WITH (autovacuum_enabled = false)",
+	} {
+		_, err := db.Exec(statement)
+		require.NoError(t, err, statement)
+	}
+
+	payload := collectFromPostgres(t, limited.String())
+
+	analyzed := findTable(t, payload, "collector_test_analyzed")
+	require.NotNil(t, analyzed.Rows, "reported the estimate")
+	assert.Equal(t, 300, *analyzed.Rows)
+
+	assert.Nil(t, findTable(t, payload, "collector_test_never_analyzed").Rows,
+		"made up a number of rows for a table PostgreSQL knows none for")
 }
 
 // usage runs the collector with --help and returns what it printed. Go's flag package writes the
